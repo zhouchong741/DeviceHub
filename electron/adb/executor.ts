@@ -10,11 +10,13 @@ const execFileAsync = promisify(execFile)
 export async function execAdb(
   adbPath: string,
   args: string[],
-  timeoutMs = 15000
+  timeoutMs = 15000,
+  signal?: AbortSignal
 ): Promise<{ stdout: string; stderr: string }> {
   const { stdout, stderr } = await execFileAsync(adbPath, args, {
     timeout: timeoutMs,
-    maxBuffer: 8 * 1024 * 1024
+    maxBuffer: 8 * 1024 * 1024,
+    signal
   })
   return { stdout, stderr }
 }
@@ -23,18 +25,40 @@ export async function pushFile(
   adbPath: string,
   serial: string,
   localPath: string,
-  remotePath: string
+  remotePath: string,
+  signal?: AbortSignal
 ): Promise<void> {
-  await execAdb(adbPath, ['-s', serial, 'push', localPath, remotePath], 30000)
+  await execAdb(adbPath, ['-s', serial, 'push', localPath, remotePath], 30000, signal)
 }
 
 export async function forwardPort(
   adbPath: string,
   serial: string,
-  localPort: number,
   remoteAbstract: string
-): Promise<void> {
-  await execAdb(adbPath, ['-s', serial, 'forward', `tcp:${localPort}`, `localabstract:${remoteAbstract}`], 10000)
+): Promise<number> {
+  const remote = `localabstract:${remoteAbstract}`
+  try {
+    const { stdout } = await execAdb(adbPath, ['-s', serial, 'forward', 'tcp:0', remote], 10000)
+    const port = Number(stdout.trim())
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+      throw new Error('ADB 没有返回有效的转发端口')
+    }
+    return port
+  } catch (error) {
+    // ADB 可能已经创建转发，但客户端未收到端口响应。只回收本次会话的远端套接字。
+    try {
+      const { stdout } = await execAdb(adbPath, ['forward', '--list'], 5000)
+      for (const line of stdout.trim().split(/\r?\n/)) {
+        const [device, local, endpoint] = line.trim().split(/\s+/)
+        if (device === serial && endpoint === remote && /^tcp:\d+$/.test(local)) {
+          await removeForward(adbPath, serial, Number(local.slice(4)))
+        }
+      }
+    } catch {
+      // ADB 已关闭或设备已断开时，保留原始错误。
+    }
+    throw error
+  }
 }
 
 export async function removeForward(adbPath: string, serial: string, localPort: number): Promise<void> {

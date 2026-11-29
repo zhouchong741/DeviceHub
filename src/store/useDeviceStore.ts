@@ -44,7 +44,7 @@ interface DeviceStoreState {
   hudMessage: string
   toast: ToastItem | null
 
-  bootstrap: () => Promise<() => void>
+  bootstrap: () => () => void
   setActiveModal: (modal: 'none' | 'wireless' | 'emulator', emuTab?: 'list' | 'create') => void
   setEmulatorModalTab: (tab: 'list' | 'create') => void
   scanWireless: () => Promise<void>
@@ -53,7 +53,7 @@ interface DeviceStoreState {
   disconnectWireless: (address: string) => Promise<void>
   pairWireless: (address: string, code: string) => Promise<boolean>
   switchUsbToWireless: (serial: string) => Promise<void>
-  refreshEmulators: () => Promise<void>
+  refreshEmulators: (isActive?: () => boolean) => Promise<void>
   createAvd: (req: CreateAvdRequest) => Promise<boolean>
   startAvd: (name: string, headless: boolean) => Promise<void>
   stopAvd: (name: string, runningSerial?: string) => Promise<void>
@@ -79,6 +79,15 @@ interface DeviceStoreState {
   dropFilesToDevices: (serials: string[], filePaths: string[]) => Promise<void>
 }
 
+export function getFileDropTargets(
+  { devices, focusedSerial }: Pick<DeviceStoreState, 'devices' | 'focusedSerial'>,
+  serials?: readonly string[]
+): string[] {
+  const online = new Set(devices.filter((device) => device.state === 'device').map((device) => device.serial))
+  const requested = serials ?? (focusedSerial === null ? undefined : [focusedSerial])
+  return requested === undefined ? [...online] : [...new Set(requested)].filter((serial) => online.has(serial))
+}
+
 function getResolvedColorScheme(): 'light' | 'dark' {
   const meta = document.querySelector('meta[name="color-scheme"]')?.getAttribute('content')
   if (meta === 'light' || meta === 'dark') return meta
@@ -100,6 +109,31 @@ function applyColorSchemeMeta(pref: ColorSchemePreference): void {
     } catch {}
   }
 }
+
+async function loadSnapshot<T>(
+  label: string,
+  read: () => Promise<T>,
+  apply: (value: T) => void,
+  isCurrent: () => boolean
+): Promise<void> {
+  try {
+    const value = await read()
+    if (isCurrent()) apply(value)
+  } catch (error) {
+    if (isCurrent()) console.warn(`[device-store] Failed to read ${label}:`, error)
+  }
+}
+
+function getEmulatorDeviceSignature(devices: AndroidDevice[]): string {
+  return devices
+    .filter((device) => device.serial.startsWith('emulator-'))
+    .map(({ serial, state, transportId, sdkVersion }) => `${serial}:${state}:${transportId ?? ''}:${sdkVersion ?? ''}`)
+    .sort()
+    .join('\n')
+}
+
+let emulatorRefreshGeneration = 0
+const pendingMirrorStarts = new Map<string, { latestEvent?: MirrorState }>()
 
 export const useDeviceStore = create<DeviceStoreState>((set, get) => ({
   adbStatus: {
@@ -139,70 +173,98 @@ export const useDeviceStore = create<DeviceStoreState>((set, get) => ({
   hudMessage: 'DroidWall 已就绪，连接 Android 真机后即可一键投屏控制。',
   toast: null,
 
-  bootstrap: async () => {
-    const [config, adbStatus, devices, states, syncControlEnabled, wirelessState, emulatorEnv, avds] = await Promise.all([
-      window.droidWall.getConfig(),
-      window.droidWall.getAdbStatus(),
-      window.droidWall.listDevices(),
-      window.droidWall.getMirrorStates(),
-      window.droidWall.getSyncControl(),
-      window.droidWall.getWirelessState(),
-      window.droidWall.getEmulatorEnv(),
-      window.droidWall.listAvds()
-    ])
+  bootstrap: () => {
+    const api = window.droidWall
+    const { hudMessage: initialHud, mirrorStates: initialMirrors } = get()
+    let active = true
+    const isActive = () => active
+    let sawDeviceUpdate = false
+    let sawAdbUpdate = false
+    let sawWirelessUpdate = false
+    let emulatorRefreshQueued = false
 
-    applyColorSchemeMeta(config.colorScheme)
-
-    const mirrorMap: Record<string, MirrorState> = {}
-    for (const s of states) {
-      mirrorMap[s.serial] = s
+    const queueEmulatorRefresh = (): void => {
+      if (emulatorRefreshQueued) return
+      emulatorRefreshQueued = true
+      queueMicrotask(() => {
+        emulatorRefreshQueued = false
+        if (active) void get().refreshEmulators(isActive)
+      })
     }
 
-    set({
-      adbStatus,
-      devices,
-      mirrorStates: mirrorMap,
-      quality: config.quality,
-      gridCols: config.gridCols,
-      colorScheme: config.colorScheme,
-      syncControlEnabled,
-      wirelessState,
-      emulatorEnv,
-      avds,
-      hudMessage: adbStatus.found
-        ? `ADB 已接入 (${adbStatus.version || 'ready'})，发现 ${devices.length} 台设备`
-        : adbStatus.error || '未找到 adb，请在左下角手动指定路径'
-    })
-
-    const unsubDevices = window.droidWall.onDevicesUpdated((nextDevices) => {
-      set((state) => {
-        const nextFocused =
-          state.focusedSerial && nextDevices.some((d) => d.serial === state.focusedSerial)
-            ? state.focusedSerial
-            : null
-        return { devices: nextDevices, focusedSerial: nextFocused }
-      })
-      void get().refreshEmulators()
-    })
-
-    const unsubMirror = window.droidWall.onMirrorState((nextState) => {
-      set((state) => ({
-        mirrorStates: {
-          ...state.mirrorStates,
-          [nextState.serial]: nextState
-        }
+    const updateDevices = (devices: AndroidDevice[]): void => {
+      set(({ focusedSerial }) => ({
+        devices,
+        focusedSerial: devices.some((device) => device.serial === focusedSerial) ? focusedSerial : null
       }))
+    }
+
+    const unsubDevices = api.onDevicesUpdated((devices) => {
+      if (!active) return
+      sawDeviceUpdate = true
+      const emulatorsChanged = getEmulatorDeviceSignature(get().devices) !== getEmulatorDeviceSignature(devices)
+      updateDevices(devices)
+      if (emulatorsChanged) queueEmulatorRefresh()
+    })
+    const unsubMirror = api.onMirrorState((state) => {
+      if (!active) return
+      const pending = pendingMirrorStarts.get(state.serial)
+      if (pending) pending.latestEvent = state
+      set(({ mirrorStates }) => ({ mirrorStates: { ...mirrorStates, [state.serial]: state } }))
+    })
+    const unsubAdb = api.onAdbStatus((adbStatus) => {
+      if (!active) return
+      sawAdbUpdate = true
+      const adbPathChanged = get().adbStatus.path !== adbStatus.path
+      set({ adbStatus })
+      if (adbPathChanged) queueEmulatorRefresh()
+    })
+    const unsubWireless = api.onWirelessUpdated((wirelessState) => {
+      if (!active) return
+      sawWirelessUpdate = true
+      set({ wirelessState })
     })
 
-    const unsubAdb = window.droidWall.onAdbStatus((nextAdb) => {
-      set({ adbStatus: nextAdb })
-    })
+    queueMicrotask(() => {
+      if (!active) return
+      void loadSnapshot('config', () => api.getConfig(), ({ quality, gridCols, colorScheme }) => {
+        applyColorSchemeMeta(colorScheme)
+        set({ quality, gridCols, colorScheme })
+      }, isActive)
+      const readAdb = loadSnapshot('ADB status', () => api.getAdbStatus(), (adbStatus) => {
+        if (!sawAdbUpdate) set({ adbStatus })
+      }, isActive)
+      const readDevices = loadSnapshot('devices', () => api.listDevices(), (devices) => {
+        if (!sawDeviceUpdate) updateDevices(devices)
+      }, isActive)
+      void loadSnapshot('mirror sessions', () => api.getMirrorStates(), (states) => {
+        const sessions = new Map(states.map((state) => [state.serial, state]))
+        for (const [serial, state] of Object.entries(get().mirrorStates)) {
+          if (state !== initialMirrors[serial]) sessions.set(serial, state)
+        }
+        set({ mirrorStates: Object.fromEntries(sessions) })
+      }, isActive)
+      void loadSnapshot('group control state', () => api.getSyncControl(), (syncControlEnabled) => {
+        set({ syncControlEnabled })
+      }, isActive)
+      void loadSnapshot('wireless state', () => api.getWirelessState(), (wirelessState) => {
+        if (!sawWirelessUpdate) set({ wirelessState })
+      }, isActive)
 
-    const unsubWireless = window.droidWall.onWirelessUpdated((nextWireless) => {
-      set({ wirelessState: nextWireless })
+      void Promise.all([readAdb, readDevices]).then(() => {
+        const { adbStatus, devices, hudMessage } = get()
+        if (!active || hudMessage !== initialHud) return
+        set({
+          hudMessage: adbStatus.found
+            ? `ADB 已接入 (${adbStatus.version || 'ready'})，发现 ${devices.length} 台设备`
+            : adbStatus.error || '未找到 adb，请在左下角手动指定路径'
+        })
+      })
     })
+    queueEmulatorRefresh()
 
     return () => {
+      active = false
       unsubDevices()
       unsubMirror()
       unsubAdb()
@@ -321,32 +383,41 @@ export const useDeviceStore = create<DeviceStoreState>((set, get) => ({
   },
 
   startMirror: async (serial) => {
-    set({ hudMessage: `正在启动 ${serial} 投屏会话...` })
+    const request: { latestEvent?: MirrorState } = {}
+    pendingMirrorStarts.set(serial, request)
+    const startingMessage = `正在启动 ${serial} 投屏会话...`
+    set({ hudMessage: startingMessage })
+
     try {
-      const state = await window.droidWall.startMirror(serial)
-      set((s) => ({
-        mirrorStates: { ...s.mirrorStates, [serial]: state },
-        hudMessage: state.error ? `投屏失败: ${state.error}` : `${serial} 投屏已连接`,
-        ...(state.error
-          ? {
-              toast: {
-                id: Date.now() + Math.random(),
-                message: `投屏失败: ${state.error}`,
-                tone: 'error' as const
-              }
-            }
-          : {})
-      }))
-    } catch (err) {
-      const msg = `投屏启动失败: ${err instanceof Error ? err.message : String(err)}`
-      set({
-        hudMessage: msg,
-        toast: { id: Date.now() + Math.random(), message: msg, tone: 'error' }
-      })
+      const reply = await window.droidWall.startMirror(serial)
+      if (pendingMirrorStarts.get(serial) !== request) return
+
+      const latest = request.latestEvent ?? reply
+      if (!request.latestEvent) {
+        set(({ mirrorStates }) => ({ mirrorStates: { ...mirrorStates, [serial]: reply } }))
+      }
+      if (get().hudMessage !== startingMessage) return
+
+      if (reply.status === 'running' && latest.status === 'running') {
+        set({ hudMessage: `${serial} 投屏已连接` })
+      } else if (latest.status === 'error') {
+        get().showToast({ message: latest.error ? `投屏失败: ${latest.error}` : '投屏启动失败', tone: 'error' })
+      } else if (latest.status === 'idle' || latest.status === 'stopping') {
+        set({ hudMessage: `已取消 ${serial} 投屏启动` })
+      }
+    } catch (error) {
+      const { hudMessage, showToast } = get()
+      if (pendingMirrorStarts.get(serial) !== request || request.latestEvent || hudMessage !== startingMessage) {
+        return
+      }
+      showToast({ message: `投屏启动失败: ${error instanceof Error ? error.message : String(error)}`, tone: 'error' })
+    } finally {
+      if (pendingMirrorStarts.get(serial) === request) pendingMirrorStarts.delete(serial)
     }
   },
 
   stopMirror: async (serial) => {
+    pendingMirrorStarts.delete(serial)
     await window.droidWall.stopMirror(serial)
     set({ hudMessage: `已断开 ${serial} 投屏会话` })
   },
@@ -406,44 +477,41 @@ export const useDeviceStore = create<DeviceStoreState>((set, get) => ({
   },
 
   pickAndDropFiles: async (serials) => {
-    const { devices, focusedSerial, dropFilesToDevices } = get()
-    const onlineSerials = devices.filter((d) => d.state === 'device').map((d) => d.serial)
-    const targets =
-      serials && serials.length > 0
-        ? serials.filter((s) => onlineSerials.includes(s))
-        : focusedSerial && onlineSerials.includes(focusedSerial)
-        ? [focusedSerial]
-        : onlineSerials
+    const state = get()
+    const targets = getFileDropTargets(state, serials)
 
     if (targets.length === 0) {
-      const msg = '当前没有处于在线状态的可用设备'
-      set({
-        hudMessage: msg,
-        toast: { id: Date.now() + Math.random(), message: msg, tone: 'warn' }
-      })
+      state.showToast({ message: '当前没有可接收文件的目标设备', tone: 'warn' })
       return
     }
 
     const filePaths = await window.droidWall.pickFilesToDrop()
     if (filePaths.length > 0) {
-      await dropFilesToDevices(targets, filePaths)
+      await state.dropFilesToDevices(targets, filePaths)
     }
   },
 
   dropFilesToDevices: async (serials, filePaths) => {
     if (serials.length === 0 || filePaths.length === 0) return
 
+    const state = get()
+    const targets = getFileDropTargets(state, serials)
+    if (targets.length === 0) {
+      state.showToast({ message: '目标设备已不在线，文件未分发', tone: 'warn' })
+      return
+    }
+
     set((s) => {
       const next = { ...s.transferringSerials }
-      for (const serial of serials) next[serial] = true
+      for (const serial of targets) next[serial] = true
       return {
         transferringSerials: next,
-        hudMessage: `正在向 ${serials.length} 台设备处理 ${filePaths.length} 个文件...`
+        hudMessage: `正在向 ${targets.length} 台设备处理 ${filePaths.length} 个文件...`
       }
     })
 
     try {
-      const res = await window.droidWall.dropFiles(serials, filePaths)
+      const res = await window.droidWall.dropFiles(targets, filePaths)
       const okCount = res.results.filter((r) => r.ok).length
       const failCount = res.results.length - okCount
 
@@ -479,7 +547,7 @@ export const useDeviceStore = create<DeviceStoreState>((set, get) => ({
     } finally {
       set((s) => {
         const next = { ...s.transferringSerials }
-        for (const serial of serials) delete next[serial]
+        for (const serial of targets) delete next[serial]
         return { transferringSerials: next }
       })
     }
@@ -536,20 +604,28 @@ export const useDeviceStore = create<DeviceStoreState>((set, get) => ({
     if (res.ok) void get().scanWireless()
   },
 
-  refreshEmulators: async () => {
-    const [emulatorEnv, avds] = await Promise.all([
-      window.droidWall.getEmulatorEnv(),
-      window.droidWall.listAvds()
-    ])
-    set((s) => {
-      const nextStarting = { ...s.startingAvdNames }
-      for (const avd of avds) {
-        if (avd.status === 'running') {
-          delete nextStarting[avd.name]
-        }
-      }
-      return { emulatorEnv, avds, startingAvdNames: nextStarting }
-    })
+  refreshEmulators: async (isActive) => {
+    const api = window.droidWall
+    const generation = ++emulatorRefreshGeneration
+    const isCurrent = () => generation === emulatorRefreshGeneration && (isActive?.() ?? true)
+    const reads = []
+    if (typeof api.getEmulatorEnv === 'function') {
+      reads.push(loadSnapshot('emulator environment', () => api.getEmulatorEnv(), (emulatorEnv) => {
+        set({ emulatorEnv })
+      }, isCurrent))
+    }
+    if (typeof api.listAvds === 'function') {
+      reads.push(loadSnapshot('AVDs', () => api.listAvds(), (avds) => {
+        set(({ startingAvdNames }) => {
+          const nextStarting = { ...startingAvdNames }
+          for (const avd of avds) {
+            if (avd.status === 'running') delete nextStarting[avd.name]
+          }
+          return { avds, startingAvdNames: nextStarting }
+        })
+      }, isCurrent))
+    }
+    await Promise.all(reads)
   },
 
   createAvd: async (req) => {

@@ -12,15 +12,7 @@ export function App() {
   const hudMessage = useDeviceStore((s) => s.hudMessage)
   const sidebarCollapsed = useDeviceStore((s) => s.sidebarCollapsed)
 
-  useEffect(() => {
-    let cleanup: (() => void) | undefined
-    void bootstrap().then((fn) => {
-      cleanup = fn
-    })
-    return () => {
-      cleanup?.()
-    }
-  }, [bootstrap])
+  useEffect(bootstrap, [bootstrap])
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden bg-[var(--shell-bg)]">

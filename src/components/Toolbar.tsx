@@ -1,5 +1,7 @@
 import { Cpu, Link2, Moon, PanelLeft, Sun, Upload, Wifi } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { isWirelessAdbSerial } from '../../shared/adb-wireless'
+import { useFileDrop } from '../hooks/useFileDrop'
 import { useDeviceStore } from '../store/useDeviceStore'
 import type { GridCols, QualityPreset } from '../types/droidwall'
 
@@ -34,19 +36,22 @@ export function Toolbar() {
   const setGridCols = useDeviceStore((s) => s.setGridCols)
   const toggleSyncControl = useDeviceStore((s) => s.toggleSyncControl)
   const pickAndDropFiles = useDeviceStore((s) => s.pickAndDropFiles)
-  const dropFilesToDevices = useDeviceStore((s) => s.dropFilesToDevices)
   const setActiveModal = useDeviceStore((s) => s.setActiveModal)
   const toggleColorScheme = useDeviceStore((s) => s.toggleColorScheme)
 
-  const onlineSerials = devices.filter((d) => d.state === 'device').map((d) => d.serial)
-  const dropTargets = focusedSerial && onlineSerials.includes(focusedSerial) ? [focusedSerial] : onlineSerials
-  const connectedWifiDevices = devices.filter((d) => /^\d+\.\d+\.\d+\.\d+:\d+$/.test(d.serial))
-  const connectedWifiIps = new Set(connectedWifiDevices.map((d) => d.serial.split(':')[0]))
-  const wirelessCount =
-    connectedWifiDevices.length +
-    wirelessState.services.filter(
-      (s) => !s.alreadyConnected && !(s.serviceType === 'connect' && connectedWifiIps.has(s.ip))
-    ).length
+  const fileDrop = useFileDrop(devices, focusedSerial)
+  const dropTargets = fileDrop.targets
+  const isFileDragging = fileDrop.dragTargetCount !== null
+  const targetCount = fileDrop.dragTargetCount ?? dropTargets.length
+  const targetFocus = isFileDragging ? fileDrop.dragFocusedSerial : focusedSerial
+  const targetLabel = targetFocus
+    ? (isFileDragging ? '拖拽开始时的专注设备' : '当前专注设备')
+    : (isFileDragging ? `${targetCount} 台在线设备` : `全部 ${targetCount} 台在线设备`)
+  const dropTitle = targetCount === 0
+    ? (targetFocus ? '专注设备不可用' : '暂无可用的目标设备')
+    : `${isFileDragging ? '释放文件' : '点击选择或拖入文件'}，安装或推送到${targetLabel}`
+  const wirelessCount = devices.filter((device) => isWirelessAdbSerial(device.serial)).length +
+    wirelessState.services.filter((service) => !service.alreadyConnected).length
 
   const toolbarRef = useRef<HTMLDivElement>(null)
   const [isDark, setIsDark] = useState(getResolvedDark)
@@ -190,31 +195,15 @@ export function Toolbar() {
 
         <button
           type="button"
-          aria-disabled={dropTargets.length === 0 ? 'true' : undefined}
-          onClick={() => void pickAndDropFiles()}
-          onDragOver={(e) => {
-            if (dropTargets.length === 0 || !e.dataTransfer.types.includes('Files')) return
-            e.preventDefault()
-            e.dataTransfer.dropEffect = 'copy'
+          aria-disabled={targetCount === 0 ? 'true' : undefined}
+          onClick={() => {
+            if (targetCount > 0) void pickAndDropFiles(dropTargets)
           }}
-          onDrop={(e) => {
-            e.preventDefault()
-            if (dropTargets.length === 0) return
-            const paths = Array.from(e.dataTransfer.files)
-              .map((f) => window.droidWall.getPathForFile(f))
-              .filter(Boolean)
-            if (paths.length > 0) {
-              void dropFilesToDevices(dropTargets, paths)
-            }
-          }}
+          onDragOver={fileDrop.handleDragOver}
+          onDragLeave={fileDrop.handleDragLeave}
+          onDrop={fileDrop.handleDrop}
           aria-label="安装 APK 或推送文件"
-          title={
-            dropTargets.length === 0
-              ? '暂无在线设备'
-              : focusedSerial
-              ? '点击选择或拖入文件，安装/推送到当前专注设备'
-              : `点击选择或拖入文件，批量安装/推送到全部 ${dropTargets.length} 台在线设备`
-          }
+          title={dropTitle}
           className="tb-btn inline-flex items-center gap-1"
         >
           <Upload className="w-3.5 h-3.5" strokeWidth={1.7} aria-hidden="true" />

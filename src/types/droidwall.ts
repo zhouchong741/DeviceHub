@@ -1,3 +1,5 @@
+import type { AdbMdnsType } from '../../shared/adb-wireless'
+
 export type QualityPreset = '540p' | '720p' | '1080p'
 export type GridCols = 2 | 3 | 4
 export type ColorSchemePreference = 'system' | 'light' | 'dark'
@@ -118,6 +120,7 @@ export interface ActionResult {
 export interface MdnsAdbService {
   instanceName: string
   serviceType: 'connect' | 'pairing'
+  mdnsType: AdbMdnsType
   ip: string
   port: number
   address: string

@@ -4,6 +4,7 @@ import { EventEmitter } from 'events'
 import * as fs from 'fs'
 import * as net from 'net'
 import * as path from 'path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { forwardPort, pushFile, removeForward } from '../adb/executor'
 import type { MirrorSessionStatus, MirrorState, QualityPreset } from '../types'
 import {
@@ -42,26 +43,6 @@ function resolveServerJarPath(): string {
   throw new Error(`未找到 scrcpy-server.jar，已检查路径: ${candidates.join(', ')}`)
 }
 
-function allocateFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer()
-    srv.unref()
-    srv.on('error', reject)
-    srv.listen(0, '127.0.0.1', () => {
-      const address = srv.address()
-      const port = typeof address === 'object' && address ? address.port : 0
-      srv.close((err) => {
-        if (err) reject(err)
-        else resolve(port)
-      })
-    })
-  })
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
 export interface VideoFramePacket {
   isConfig: boolean
   isKeyFrame: boolean
@@ -79,9 +60,7 @@ export class DeviceSession extends EventEmitter {
   private warning: string | undefined
   private error: string | undefined
 
-  private scidHex = ''
   private localPort = 0
-  private forwardActive = false
   private serverProc: ChildProcessWithoutNullStreams | null = null
   private videoSocket: net.Socket | null = null
   private controlSocket: net.Socket | null = null
@@ -93,6 +72,8 @@ export class DeviceSession extends EventEmitter {
   private byteCounter = 0
   private statsTimer: NodeJS.Timeout | null = null
   private clipboardSeq = 1n
+  private startWork: Promise<void> | null = null
+  private startAbort: AbortController | null = null
   private stopPromise: Promise<void> | null = null
 
   constructor(
@@ -122,25 +103,36 @@ export class DeviceSession extends EventEmitter {
   }
 
   async start(): Promise<void> {
-    if (this.status === 'starting' || this.status === 'running') return
+    if (this.startWork || this.status === 'running' || this.status === 'stopping') return
     this.stopPromise = null
-    this.setStatus('starting')
     this.error = undefined
     this.warning = undefined
     this.displayPower = true
     this.lastConfigPayload = null
 
+    const controller = new AbortController()
+    this.startAbort = controller
+    this.startWork = Promise.resolve().then(() => this.startInternal(controller.signal))
+    this.setStatus('starting')
     try {
+      await this.startWork
+      await this.stopPromise
+    } finally {
+      this.startWork = null
+      this.startAbort = null
+    }
+  }
+
+  private async startInternal(signal: AbortSignal): Promise<void> {
+    try {
+      signal.throwIfAborted()
       const jarPath = resolveServerJarPath()
-      const scidInt = crypto.randomInt(0, 0x7fffffff)
-      this.scidHex = scidInt.toString(16).padStart(8, '0')
-      this.localPort = await allocateFreePort()
-
-      await pushFile(this.adbPath, this.serial, jarPath, REMOTE_SERVER_PATH)
-      await forwardPort(this.adbPath, this.serial, this.localPort, `scrcpy_${this.scidHex}`)
-      this.forwardActive = true
-
-      if (this.isCancelledDuringStart()) return
+      const scidHex = crypto.randomInt(0, 0x7fffffff).toString(16).padStart(8, '0')
+      await pushFile(this.adbPath, this.serial, jarPath, REMOTE_SERVER_PATH, signal)
+      signal.throwIfAborted()
+      // 等待转发返回端口，停止时才有准确的地址可回收。
+      this.localPort = await forwardPort(this.adbPath, this.serial, `scrcpy_${scidHex}`)
+      signal.throwIfAborted()
 
       const preset = QUALITY_PRESETS[this.quality]
       const shellCmd = [
@@ -149,7 +141,7 @@ export class DeviceSession extends EventEmitter {
         '/',
         'com.genymobile.scrcpy.Server',
         SCRCPY_SERVER_VERSION,
-        `scid=${this.scidHex}`,
+        `scid=${scidHex}`,
         'tunnel_forward=true',
         'audio=false',
         'control=true',
@@ -166,34 +158,39 @@ export class DeviceSession extends EventEmitter {
       this.serverProc = spawn(this.adbPath, ['-s', this.serial, 'shell', shellCmd])
       this.attachServerLogs(this.serverProc)
 
-      const { videoSocket, initialChunk } = await this.connectVideoSocketWithRetry()
-      if (this.isCancelledDuringStart()) {
-        videoSocket.destroy()
-        return
-      }
+      const { videoSocket, initialChunk } = await this.connectVideoSocketWithRetry(signal)
       this.videoSocket = videoSocket
+      signal.throwIfAborted()
 
-      this.controlSocket = await this.connectControlSocket()
-      if (this.isCancelledDuringStart()) {
-        this.controlSocket.destroy()
-        return
-      }
+      this.controlSocket = await this.connectControlSocket(signal)
+      signal.throwIfAborted()
+      if (videoSocket.destroyed || this.controlSocket.destroyed) throw new Error('scrcpy 隧道连接已关闭')
       this.controlSocket.setNoDelay(true)
+      this.controlSocket.on('error', (error) => {
+        if (this.status !== 'running') return
+        this.error = error.message
+        void this.stopInternal('error')
+      })
+      this.controlSocket.on('close', () => {
+        if (this.status !== 'running') return
+        this.error = 'scrcpy 控制连接已关闭'
+        void this.stopInternal('error')
+      })
 
       this.setupVideoPipeline(videoSocket, initialChunk)
+      signal.throwIfAborted()
       this.startStatsLoop()
       this.setStatus('running')
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      this.error = msg
-      await this.stopInternal('error')
+      if (!signal.aborted) {
+        this.error = err instanceof Error ? err.message : String(err)
+        void this.stopInternal('error')
+      }
     }
   }
 
-  async stop(): Promise<void> {
-    if (this.stopPromise) return this.stopPromise
-    this.stopPromise = this.stopInternal('idle')
-    return this.stopPromise
+  stop(): Promise<void> {
+    return this.stopInternal('idle')
   }
 
   requestKeyFrame(): void {
@@ -345,6 +342,11 @@ export class DeviceSession extends EventEmitter {
     proc.stdout.on('data', inspectLog)
     proc.stderr.on('data', inspectLog)
 
+    proc.on('error', (error) => {
+      if (this.status !== 'running' && this.status !== 'starting') return
+      this.error = error.message
+      void this.stopInternal('error')
+    })
     proc.on('exit', (code) => {
       if (this.status === 'running' || this.status === 'starting') {
         if (code !== 0 && !this.error) {
@@ -355,25 +357,22 @@ export class DeviceSession extends EventEmitter {
     })
   }
 
-  private async connectVideoSocketWithRetry(): Promise<{ videoSocket: net.Socket; initialChunk: Buffer }> {
+  private async connectVideoSocketWithRetry(signal: AbortSignal): Promise<{ videoSocket: net.Socket; initialChunk: Buffer }> {
     const maxAttempts = 40
     for (let i = 0; i < maxAttempts; i++) {
-      if (this.status !== 'starting') {
-        throw new Error('投屏已取消')
-      }
+      signal.throwIfAborted()
       try {
-        const result = await this.attemptVideoHandshake()
-        return result
+        return await this.attemptVideoHandshake(signal)
       } catch {
-        await delay(100)
+        await delay(100, undefined, { signal })
       }
     }
     throw new Error(this.error || '连接 scrcpy-server 视频隧道超时，请确认设备处于解锁与授权状态。')
   }
 
-  private attemptVideoHandshake(): Promise<{ videoSocket: net.Socket; initialChunk: Buffer }> {
+  private attemptVideoHandshake(signal: AbortSignal): Promise<{ videoSocket: net.Socket; initialChunk: Buffer }> {
     return new Promise((resolve, reject) => {
-      const socket = net.createConnection({ host: '127.0.0.1', port: this.localPort })
+      const socket = net.createConnection({ host: '127.0.0.1', port: this.localPort, signal })
       let settled = false
 
       const timer = setTimeout(() => {
@@ -409,9 +408,9 @@ export class DeviceSession extends EventEmitter {
     })
   }
 
-  private connectControlSocket(): Promise<net.Socket> {
+  private connectControlSocket(signal: AbortSignal): Promise<net.Socket> {
     return new Promise((resolve, reject) => {
-      const socket = net.createConnection({ host: '127.0.0.1', port: this.localPort })
+      const socket = net.createConnection({ host: '127.0.0.1', port: this.localPort, signal })
       const timer = setTimeout(() => {
         socket.destroy()
         reject(new Error('Control socket connect timeout'))
@@ -489,10 +488,20 @@ export class DeviceSession extends EventEmitter {
     }, 1000)
   }
 
-  private async stopInternal(finalStatus: 'idle' | 'error'): Promise<void> {
-    if (this.status === 'stopping' || this.status === finalStatus) return
-    this.status = 'stopping'
-    this.emitState()
+  private stopInternal(finalStatus: 'idle' | 'error'): Promise<void> {
+    if (this.stopPromise) return this.stopPromise
+    if (this.status === 'idle') return Promise.resolve()
+
+    const wasStarting = this.status === 'starting'
+    this.stopPromise = Promise.resolve().then(() => this.finishStop(finalStatus))
+    this.setStatus('stopping')
+    if (wasStarting) this.startAbort?.abort()
+    return this.stopPromise
+  }
+
+  private async finishStop(finalStatus: 'idle' | 'error'): Promise<void> {
+    // 启动可能正在等待转发端口，必须在启动阶段停止产生资源后才清理。
+    await this.startWork
 
     if (this.statsTimer) {
       clearInterval(this.statsTimer)
@@ -511,31 +520,44 @@ export class DeviceSession extends EventEmitter {
     }
     this.parser = null
 
-    if (this.serverProc) {
-      const proc = this.serverProc
-      this.serverProc = null
-      try {
-        proc.kill('SIGTERM')
-        setTimeout(() => {
-          if (!proc.killed) proc.kill('SIGKILL')
-        }, 500)
-      } catch {
-        // ignore
-      }
-    }
-
-    if (this.forwardActive && this.localPort > 0) {
-      this.forwardActive = false
-      await removeForward(this.adbPath, this.serial, this.localPort)
-    }
+    const proc = this.serverProc
+    this.serverProc = null
+    const port = this.localPort
+    this.localPort = 0
+    await Promise.all([
+      proc && this.stopServerProcess(proc),
+      port > 0 && removeForward(this.adbPath, this.serial, port)
+    ])
 
     this.fps = 0
     this.bitrateKbps = 0
     this.setStatus(finalStatus)
   }
 
-  private isCancelledDuringStart(): boolean {
-    return this.status !== 'starting'
+  private stopServerProcess(proc: ChildProcessWithoutNullStreams): Promise<void> {
+    if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve()
+    return new Promise((resolve) => {
+      const finish = (): void => {
+        clearTimeout(timer)
+        proc.off('exit', finish)
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL')
+        } catch {
+          // 子进程可能已退出。
+        } finally {
+          finish()
+        }
+      }, 500)
+      proc.once('exit', finish)
+      try {
+        if (!proc.kill('SIGTERM')) finish()
+      } catch {
+        finish()
+      }
+    })
   }
 
   private setStatus(status: MirrorSessionStatus): void {

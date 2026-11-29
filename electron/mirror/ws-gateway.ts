@@ -1,6 +1,7 @@
+import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'http'
 import { URL } from 'url'
-import { WebSocket, WebSocketServer } from 'ws'
+import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import type { MirrorState } from '../types'
 import type { DeviceSession, VideoFramePacket } from './device-session'
 import type { SessionManager } from './session-manager'
@@ -8,6 +9,18 @@ import type { SessionManager } from './session-manager'
 const WS_MSG_SESSION_META = 0x01
 const WS_MSG_VIDEO_FRAME = 0x02
 const WS_MSG_STATE = 0x03
+const MIRROR_PATH = '/mirror'
+const TICKET_TTL_MS = 15_000
+const MAX_PENDING_TICKETS = 256
+// 包含文本经 JSON 转义后的开销，仍可传输 scrcpy 支持的最长剪贴板内容。
+const MAX_CONTROL_PAYLOAD_BYTES = 2 * 1024 * 1024
+const MAX_POINTER_ID = 0xffffffffffffffffn
+
+interface WsTicket {
+  serial: string
+  origin: string
+  expiresAt: number
+}
 
 type ClientControlMessage =
   | { type: 'touch'; action: 'down' | 'move' | 'up'; pointerId?: string | number; xRatio: number; yRatio: number }
@@ -18,6 +31,59 @@ type ClientControlMessage =
   | { type: 'clipboard'; text: string; paste?: boolean }
   | { type: 'displayPower'; on: boolean }
   | { type: 'rotate' }
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function isInt32(value: unknown): value is number {
+  return isFiniteNumber(value) && Number.isInteger(value) && value >= -0x80000000 && value <= 0x7fffffff
+}
+
+function isPointerId(value: unknown): value is string | number {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0
+  return typeof value === 'string' && /^[0-9]{1,20}$/.test(value) && BigInt(value) <= MAX_POINTER_ID
+}
+
+function isClientControlMessage(value: unknown): value is ClientControlMessage {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const msg = value as Record<string, unknown>
+  switch (msg.type) {
+    case 'touch':
+      return (
+        (msg.action === 'down' || msg.action === 'move' || msg.action === 'up') &&
+        (msg.pointerId === undefined || isPointerId(msg.pointerId)) &&
+        isFiniteNumber(msg.xRatio) &&
+        isFiniteNumber(msg.yRatio)
+      )
+    case 'scroll':
+      return (
+        isFiniteNumber(msg.xRatio) &&
+        isFiniteNumber(msg.yRatio) &&
+        isFiniteNumber(msg.hScroll) &&
+        isFiniteNumber(msg.vScroll)
+      )
+    case 'key':
+      return (
+        (msg.action === 'down' || msg.action === 'up') &&
+        isInt32(msg.keycode) &&
+        (msg.repeat === undefined || isInt32(msg.repeat)) &&
+        (msg.metaState === undefined || isInt32(msg.metaState))
+      )
+    case 'nav':
+      return msg.key === 'back' || msg.key === 'home' || msg.key === 'app_switch'
+    case 'text':
+      return typeof msg.text === 'string'
+    case 'clipboard':
+      return typeof msg.text === 'string' && (msg.paste === undefined || typeof msg.paste === 'boolean')
+    case 'displayPower':
+      return typeof msg.on === 'boolean'
+    case 'rotate':
+      return true
+    default:
+      return false
+  }
+}
 
 function encodeSessionMetaPacket(width: number, height: number): Buffer {
   const buf = Buffer.allocUnsafe(9)
@@ -50,6 +116,8 @@ export class MirrorWsGateway {
   private port = 0
   private clientsBySerial = new Map<string, Set<WebSocket>>()
   private boundSessions = new WeakSet<DeviceSession>()
+  private tickets = new Map<string, WsTicket>()
+  private authorizedUpgrades = new WeakMap<IncomingMessage, string>()
 
   constructor(private readonly sessionManager: SessionManager) {
     this.sessionManager.on('session-created', (session: DeviceSession) => {
@@ -63,7 +131,10 @@ export class MirrorWsGateway {
       const wss = new WebSocketServer({
         host: '127.0.0.1',
         port: 0,
-        perMessageDeflate: false
+        path: MIRROR_PATH,
+        perMessageDeflate: false,
+        maxPayload: MAX_CONTROL_PAYLOAD_BYTES,
+        verifyClient: ({ req }: { req: IncomingMessage }) => this.authorizeUpgrade(req)
       })
 
       wss.once('listening', () => {
@@ -78,14 +149,30 @@ export class MirrorWsGateway {
     })
   }
 
-  getWsUrl(serial: string): string {
-    return `ws://127.0.0.1:${this.port}/mirror?serial=${encodeURIComponent(serial)}`
+  getWsUrl(serial: string, origin: string): string {
+    if (!this.wss) throw new Error('投屏网关尚未启动')
+    if (!serial || !origin || !this.hasActiveSession(serial)) throw new Error('投屏会话已不可用')
+
+    const now = Date.now()
+    for (const [token, ticket] of this.tickets) {
+      if (ticket.expiresAt <= now) this.tickets.delete(token)
+    }
+    if (this.tickets.size >= MAX_PENDING_TICKETS) throw new Error('投屏连接过多，请稍后重试')
+
+    const token = randomBytes(32).toString('base64url')
+    this.tickets.set(token, { serial, origin, expiresAt: now + TICKET_TTL_MS })
+    const url = new URL(MIRROR_PATH, `ws://127.0.0.1:${this.port}`)
+    url.searchParams.set('serial', serial)
+    url.searchParams.set('ticket', token)
+    return url.href
   }
 
   async stop(): Promise<void> {
     if (!this.wss) return
     const wss = this.wss
     this.wss = null
+    this.port = 0
+    this.tickets.clear()
     for (const set of this.clientsBySerial.values()) {
       for (const ws of set) {
         ws.terminate()
@@ -93,6 +180,32 @@ export class MirrorWsGateway {
     }
     this.clientsBySerial.clear()
     await new Promise<void>((resolve) => wss.close(() => resolve()))
+  }
+
+  private hasActiveSession(serial: string): boolean {
+    const status = this.sessionManager.getSession(serial)?.getState().status
+    return status === 'starting' || status === 'running'
+  }
+
+  private authorizeUpgrade(req: IncomingMessage): boolean {
+    if (!this.wss || !req.url || typeof req.headers.origin !== 'string') return false
+    const url = URL.parse(req.url, 'http://127.0.0.1')
+    if (!url || url.pathname !== MIRROR_PATH) return false
+
+    const serial = url.searchParams.get('serial')
+    const token = url.searchParams.get('ticket')
+    if (!serial || !token) return false
+    const ticket = this.tickets.get(token)
+    if (!ticket) return false
+    if (ticket.expiresAt <= Date.now()) {
+      this.tickets.delete(token)
+      return false
+    }
+    if (ticket.serial !== serial || ticket.origin !== req.headers.origin || !this.hasActiveSession(serial)) return false
+
+    this.tickets.delete(token)
+    this.authorizedUpgrades.set(req, serial)
+    return true
   }
 
   private bindSession(session: DeviceSession): void {
@@ -113,10 +226,11 @@ export class MirrorWsGateway {
   }
 
   private handleConnection(ws: WebSocket, req: IncomingMessage): void {
-    const url = new URL(req.url || '/', 'http://127.0.0.1')
-    const serial = url.searchParams.get('serial')
+    ws.on('error', () => ws.terminate())
+    const serial = this.authorizedUpgrades.get(req)
+    this.authorizedUpgrades.delete(req)
     if (!serial) {
-      ws.close(1008, 'Missing serial')
+      ws.close(1008, 'Unauthorized')
       return
     }
 
@@ -151,8 +265,8 @@ export class MirrorWsGateway {
       }
     }
 
-    ws.on('message', (data) => {
-      this.handleClientMessage(serial, data)
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) this.handleClientMessage(serial, data)
     })
 
     ws.on('close', () => {
@@ -172,18 +286,17 @@ export class MirrorWsGateway {
     })
   }
 
-  private handleClientMessage(serial: string, raw: unknown): void {
+  private handleClientMessage(serial: string, raw: RawData): void {
     const originSession = this.sessionManager.getSession(serial)
-    if (!originSession) return
+    if (!originSession || originSession.getState().status !== 'running' || !Buffer.isBuffer(raw)) return
 
-    let msg: ClientControlMessage
+    let msg: unknown
     try {
-      const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf-8') : ''
-      if (!text) return
-      msg = JSON.parse(text) as ClientControlMessage
+      msg = JSON.parse(raw.toString('utf-8'))
     } catch {
       return
     }
+    if (!isClientControlMessage(msg)) return
 
     const targets = this.sessionManager.isSyncControlEnabled()
       ? this.sessionManager.getRunningSessions()
@@ -191,7 +304,11 @@ export class MirrorWsGateway {
     if (targets.length === 0) return
 
     for (const session of targets) {
-      this.dispatchToSession(session, msg)
+      try {
+        this.dispatchToSession(session, msg)
+      } catch (error) {
+        console.error('[MirrorWebSocket] Failed to dispatch control message', error)
+      }
     }
   }
 

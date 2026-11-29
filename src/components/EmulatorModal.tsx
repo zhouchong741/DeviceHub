@@ -25,7 +25,7 @@ export function EmulatorModal() {
   const wipeAvdData = useDeviceStore((s) => s.wipeAvdData)
   const deleteAvd = useDeviceStore((s) => s.deleteAvd)
 
-  const [pendingDelete, setPendingDelete] = useState<AvdInfo | null>(null)
+  const [pendingAction, setPendingAction] = useState<{ type: 'wipe' | 'delete'; avd: AvdInfo } | null>(null)
   const [busy, setBusy] = useState(false)
 
   // 新建表单状态
@@ -44,8 +44,13 @@ export function EmulatorModal() {
 
   if (activeModal !== 'emulator') return null
 
+  const nameInUse = avds.some((avd) => avd.name.toLowerCase() === name.trim().toLowerCase())
+  const actionAvd = avds.find((avd) => avd.name === pendingAction?.avd.name && avd.path === pendingAction.avd.path)
+  const actionAllowed = actionAvd && !startingAvdNames[actionAvd.name] &&
+    (pendingAction?.type === 'delete' || actionAvd.status === 'stopped')
+
   const handleCreate = async (startAfterCreate: boolean): Promise<void> => {
-    if (busy || !name.trim() || !systemImageId) return
+    if (busy || !name.trim() || nameInUse || !systemImageId) return
     setBusy(true)
     try {
       const ok = await createAvd({
@@ -66,12 +71,16 @@ export function EmulatorModal() {
     }
   }
 
-  const handleConfirmDelete = async (): Promise<void> => {
-    if (!pendingDelete || busy) return
+  const handleConfirmAction = async (): Promise<void> => {
+    if (!pendingAction || !actionAvd || !actionAllowed || busy) return
     setBusy(true)
     try {
-      await deleteAvd(pendingDelete.name, pendingDelete.runningSerial)
-      setPendingDelete(null)
+      if (pendingAction.type === 'delete') {
+        await deleteAvd(actionAvd.name, actionAvd.runningSerial)
+      } else {
+        await wipeAvdData(actionAvd.name)
+      }
+      setPendingAction(null)
     } finally {
       setBusy(false)
     }
@@ -175,30 +184,32 @@ export function EmulatorModal() {
               </div>
             </div>
 
-            {/* 彻底删除二次确认 */}
-            {pendingDelete && (
+            {pendingAction && (
               <div className="p-3.5 rounded-xl border border-[var(--accent-red)]/35 bg-[var(--accent-red)]/10 flex items-center justify-between gap-4">
                 <div className="text-[12px] leading-relaxed text-[var(--text-primary)]">
-                  确定要彻底删除 <strong className="text-[var(--accent-red)]">{pendingDelete.name}</strong> 吗？
+                  确定要{pendingAction.type === 'delete' ? '彻底删除' : '重置'}
+                  {' '}<strong className="text-[var(--accent-red)]">{pendingAction.avd.name}</strong> 吗？
                   <br />
-                  将永久移除 <span className="mono-num">{pendingDelete.path}</span> 与配置，立即释放{' '}
-                  <strong className="mono-num">{formatBytes(pendingDelete.sizeBytes)}</strong> 磁盘空间（不可恢复）。
+                  {pendingAction.type === 'delete'
+                    ? <>将永久移除 <span className="mono-num">{pendingAction.avd.path}</span> 中的数据与模拟器配置。</>
+                    : '将永久清空应用、用户数据和快照。'}
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setPendingDelete(null)}
+                    disabled={busy}
+                    onClick={() => setPendingAction(null)}
                     className="sidebar-primary-btn px-3 py-1.5 rounded-[8px] text-[11.5px] font-medium cursor-pointer"
                   >
                     取消
                   </button>
                   <button
                     type="button"
-                    disabled={busy}
-                    onClick={() => void handleConfirmDelete()}
+                    disabled={busy || !actionAllowed}
+                    onClick={() => void handleConfirmAction()}
                     className="px-3 py-1.5 rounded-[8px] bg-[var(--accent-red)] text-white text-[11.5px] font-medium hover:brightness-110 disabled:opacity-50 cursor-pointer"
                   >
-                    {busy ? '清理中...' : '确认彻底删除'}
+                    {busy ? '清理中...' : pendingAction.type === 'delete' ? '确认彻底删除' : '确认重置'}
                   </button>
                 </div>
               </div>
@@ -270,7 +281,7 @@ export function EmulatorModal() {
                         <>
                           <button
                             type="button"
-                            disabled={Boolean(startingAvdNames[avd.name])}
+                            disabled={busy || Boolean(startingAvdNames[avd.name]) || pendingAction?.avd.name === avd.name}
                             onClick={() => void startAvd(avd.name, true)}
                             className="px-2.5 py-1.5 rounded-[8px] bg-[var(--accent-blue)] text-white text-[11.5px] font-medium inline-flex items-center gap-1 hover:brightness-110 disabled:opacity-60 cursor-pointer"
                             title="无头后台启动，画面直接接入 DroidWall"
@@ -284,8 +295,9 @@ export function EmulatorModal() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => void wipeAvdData(avd.name)}
-                            className="sidebar-primary-btn px-2.5 py-1.5 rounded-[8px] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                            disabled={busy || Boolean(startingAvdNames[avd.name])}
+                            onClick={() => setPendingAction({ type: 'wipe', avd })}
+                            className="sidebar-primary-btn px-2.5 py-1.5 rounded-[8px] text-[11.5px] font-medium inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
                             title="清空应用和用户数据，保留系统"
                           >
                             <RotateCcw className="w-3 h-3" strokeWidth={1.7} />
@@ -296,8 +308,9 @@ export function EmulatorModal() {
 
                       <button
                         type="button"
-                        onClick={() => setPendingDelete(avd)}
-                        className="px-2.5 py-1.5 rounded-[8px] border border-[var(--accent-red)]/30 bg-[var(--accent-red)]/10 text-[var(--accent-red)] text-[11.5px] font-medium inline-flex items-center gap-1 hover:bg-[var(--accent-red)]/20 cursor-pointer"
+                        disabled={busy || Boolean(startingAvdNames[avd.name])}
+                        onClick={() => setPendingAction({ type: 'delete', avd })}
+                        className="px-2.5 py-1.5 rounded-[8px] border border-[var(--accent-red)]/30 bg-[var(--accent-red)]/10 text-[var(--accent-red)] text-[11.5px] font-medium inline-flex items-center gap-1 hover:bg-[var(--accent-red)]/20 disabled:opacity-60 cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" strokeWidth={1.7} />
                         <span>彻底删除</span>
@@ -319,9 +332,11 @@ export function EmulatorModal() {
                 <input
                   type="text"
                   value={name}
+                  aria-invalid={nameInUse}
                   onChange={(e) => setName(e.target.value)}
                   className="mono-num px-3 py-2 rounded-[9px] border border-[var(--action-pill-border)] bg-[var(--canvas-surface)] text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-blue)]"
                 />
+                {nameInUse && <span className="text-[11.5px] text-[var(--accent-red)]">已存在同名模拟器</span>}
               </label>
 
               <label className="flex flex-col gap-1.5">
@@ -413,7 +428,7 @@ export function EmulatorModal() {
                 </button>
                 <button
                   type="button"
-                  disabled={busy || creatingAvd || !name.trim() || !systemImageId}
+                  disabled={busy || creatingAvd || !name.trim() || nameInUse || !systemImageId}
                   onClick={() => void handleCreate(false)}
                   className="sidebar-primary-btn px-3.5 py-1.5 rounded-[8px] text-[12px] font-medium disabled:opacity-50 cursor-pointer"
                 >
@@ -421,7 +436,7 @@ export function EmulatorModal() {
                 </button>
                 <button
                   type="button"
-                  disabled={busy || creatingAvd || !name.trim() || !systemImageId || !emulatorEnv.emulatorPath}
+                  disabled={busy || creatingAvd || !name.trim() || nameInUse || !systemImageId || !emulatorEnv.emulatorPath}
                   onClick={() => void handleCreate(true)}
                   className="px-3.5 py-1.5 rounded-[8px] bg-[var(--accent-blue)] text-white text-[12px] font-medium hover:brightness-110 disabled:opacity-50 cursor-pointer"
                 >

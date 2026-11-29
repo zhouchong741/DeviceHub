@@ -22,9 +22,11 @@ import type { AndroidDevice } from '../types/droidwall'
 interface DeviceCardProps {
   device: AndroidDevice
   focused: boolean
+  onFileDragOver: () => boolean
+  onFileDrop: () => boolean
 }
 
-export function DeviceCard({ device, focused }: DeviceCardProps) {
+export function DeviceCard({ device, focused, onFileDragOver, onFileDrop }: DeviceCardProps) {
   const mirrorState = useDeviceStore((s) => s.mirrorStates[device.serial])
   const syncControlEnabled = useDeviceStore((s) => s.syncControlEnabled)
   const isTransferring = useDeviceStore((s) => Boolean(s.transferringSerials[device.serial]))
@@ -36,6 +38,7 @@ export function DeviceCard({ device, focused }: DeviceCardProps) {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [isDragOver, setIsDragOver] = useState(false)
+  const canDropFiles = device.state === 'device'
   const status = mirrorState?.status ?? 'idle'
 
   const { videoSize, wsConnected, liveState, sendControl } = useMirrorStream(device.serial, status, canvasRef)
@@ -84,12 +87,12 @@ export function DeviceCard({ device, focused }: DeviceCardProps) {
     : 'bg-[var(--text-tertiary)]'
 
   const handleDragOver = (e: React.DragEvent<HTMLElement>): void => {
-    if (device.state !== 'device') return
     if (!e.dataTransfer.types.includes('Files')) return
     e.preventDefault()
     e.stopPropagation()
-    e.dataTransfer.dropEffect = 'copy'
-    if (!isDragOver) setIsDragOver(true)
+    const acceptsDrag = onFileDragOver() && canDropFiles
+    e.dataTransfer.dropEffect = acceptsDrag ? 'copy' : 'none'
+    if (isDragOver !== acceptsDrag) setIsDragOver(acceptsDrag)
   }
 
   const handleDragLeave = (e: React.DragEvent<HTMLElement>): void => {
@@ -103,7 +106,7 @@ export function DeviceCard({ device, focused }: DeviceCardProps) {
     e.preventDefault()
     e.stopPropagation()
     setIsDragOver(false)
-    if (device.state !== 'device') return
+    if (!onFileDrop() || !canDropFiles) return
     const filePaths = Array.from(e.dataTransfer.files)
       .map((f) => window.droidWall.getPathForFile(f))
       .filter(Boolean)
@@ -119,7 +122,7 @@ export function DeviceCard({ device, focused }: DeviceCardProps) {
       onDrop={handleDrop}
       className={`device-card relative mx-auto w-full overflow-hidden flex flex-col transition-shadow ${
         !focused && isLandscape ? 'sm:col-span-2' : ''
-      } ${isDragOver ? 'ring-2 ring-[var(--accent-blue)]' : ''}`}
+      } ${isDragOver && canDropFiles ? 'ring-2 ring-[var(--accent-blue)]' : ''}`}
       style={{ maxWidth: cardMaxWidth }}
     >
       {/* 卡片顶栏 */}
@@ -198,23 +201,24 @@ export function DeviceCard({ device, focused }: DeviceCardProps) {
             {...controlHandlers}
           />
 
-          {/* 非运行状态的语义遮罩引导 */}
-          {!isRunning && (
+          {(!isRunning || !wsConnected) && (
             <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center bg-black/55 backdrop-blur-sm rounded-[14px] gap-3">
               {isUnauth ? (
                 <>
                   <ShieldAlert className="w-7 h-7 text-[var(--accent-amber)]" strokeWidth={1.5} aria-hidden="true" />
                   <div className="space-y-1">
-                    <div className="text-[12.5px] font-medium text-white">等待 USB 调试授权</div>
+                    <div className="text-[12.5px] font-medium text-white">等待调试授权</div>
                     <div className="text-[11px] text-white/65">请在手机弹出框中点击「允许」</div>
                   </div>
                 </>
               ) : isOffline ? (
                 <div className="text-[12px] text-white/70">设备当前处于离线状态</div>
-              ) : isStarting ? (
+              ) : isStarting || isRunning ? (
                 <>
                   <Loader2 className="w-6 h-6 text-[var(--accent-blue)] animate-spin" strokeWidth={1.7} aria-hidden="true" />
-                  <div className="text-[12px] text-white/85">正在建立 scrcpy v5.0.1 硬件视频流...</div>
+                  <div className="text-[12px] text-white/85" role="status">
+                    {isRunning ? '正在重新连接投屏…' : '正在建立 scrcpy v5.0.1 硬件视频流...'}
+                  </div>
                 </>
               ) : (
                 <>
@@ -249,7 +253,7 @@ export function DeviceCard({ device, focused }: DeviceCardProps) {
           )}
 
           {/* 拖拽安装 / 文件推送引导遮罩 */}
-          {(isDragOver || isTransferring) && (
+          {((isDragOver && canDropFiles) || isTransferring) && (
             <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center bg-black/65 backdrop-blur-md rounded-[14px] gap-2 pointer-events-none">
               {isTransferring ? (
                 <>

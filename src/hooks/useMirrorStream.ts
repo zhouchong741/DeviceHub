@@ -4,6 +4,9 @@ import type { MirrorSessionStatus, MirrorState } from '../types/droidwall'
 const WS_MSG_SESSION_META = 0x01
 const WS_MSG_VIDEO_FRAME = 0x02
 const WS_MSG_STATE = 0x03
+const INITIAL_RETRY_MS = 300
+const MAX_RETRY_MS = 5000
+const CONNECT_TIMEOUT_MS = 5000
 
 function toHex2(n: number): string {
   return n.toString(16).padStart(2, '0').toUpperCase()
@@ -89,18 +92,14 @@ export function useMirrorStream(
     }
 
     let disposed = false
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    let connectTimer: ReturnType<typeof setTimeout> | undefined
+    let retryDelay = INITIAL_RETRY_MS
 
     const closeDecoder = (): void => {
-      if (decoderRef.current) {
-        try {
-          if (decoderRef.current.state !== 'closed') {
-            decoderRef.current.close()
-          }
-        } catch {
-          // ignore
-        }
-        decoderRef.current = null
-      }
+      const decoder = decoderRef.current
+      decoderRef.current = null
+      if (decoder && decoder.state !== 'closed') decoder.close()
       currentCodecRef.current = null
       waitingKeyFrameRef.current = true
     }
@@ -114,6 +113,7 @@ export function useMirrorStream(
       const decoder = new VideoDecoder({
         output: (frame) => {
           try {
+            if (disposed || decoderRef.current !== decoder) return
             const canvas = canvasRef.current
             if (canvas) {
               if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
@@ -129,6 +129,7 @@ export function useMirrorStream(
           }
         },
         error: (err) => {
+          if (disposed || decoderRef.current !== decoder) return
           console.error(`[VideoDecoder:${serial}]`, err)
           closeDecoder()
         }
@@ -145,24 +146,55 @@ export function useMirrorStream(
       waitingKeyFrameRef.current = true
     }
 
-    const startConnection = async (): Promise<void> => {
-      const wsUrl = await window.droidWall.getMirrorWsUrl(serial)
-      if (disposed) return
+    const scheduleReconnect = (): void => {
+      if (disposed || retryTimer !== undefined) return
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined
+        void startConnection()
+      }, retryDelay)
+      retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS)
+    }
 
-      const ws = new WebSocket(wsUrl)
+    const startConnection = async (): Promise<void> => {
+      let ws: WebSocket
+      try {
+        const wsUrl = await window.droidWall.getMirrorWsUrl(serial)
+        if (disposed) return
+        ws = new WebSocket(wsUrl)
+      } catch {
+        scheduleReconnect()
+        return
+      }
+
       ws.binaryType = 'arraybuffer'
       wsRef.current = ws
+      let openedAt: number | undefined
 
       ws.onopen = () => {
-        if (!disposed) setWsConnected(true)
+        if (disposed || wsRef.current !== ws) return
+        clearTimeout(connectTimer)
+        openedAt = Date.now()
+        setWsConnected(true)
       }
 
-      ws.onclose = () => {
-        if (!disposed) setWsConnected(false)
+      const handleDisconnect = (): void => {
+        if (disposed || wsRef.current !== ws) return
+        clearTimeout(connectTimer)
+        wsRef.current = null
+        if (ws.readyState < WebSocket.CLOSING) ws.close()
+        setWsConnected(false)
+        setLiveState(null)
+        lastConfigRef.current = null
+        closeDecoder()
+        if (openedAt !== undefined && Date.now() - openedAt >= MAX_RETRY_MS) retryDelay = INITIAL_RETRY_MS
+        scheduleReconnect()
       }
+      ws.onclose = handleDisconnect
+      ws.onerror = handleDisconnect
+      connectTimer = setTimeout(handleDisconnect, CONNECT_TIMEOUT_MS)
 
       ws.onmessage = (event) => {
-        if (disposed || !(event.data instanceof ArrayBuffer)) return
+        if (disposed || wsRef.current !== ws || !(event.data instanceof ArrayBuffer)) return
         const bytes = new Uint8Array(event.data)
         if (bytes.length < 1) return
 
@@ -251,11 +283,12 @@ export function useMirrorStream(
 
     return () => {
       disposed = true
+      clearTimeout(retryTimer)
+      clearTimeout(connectTimer)
       setWsConnected(false)
-      if (wsRef.current) {
-        wsRef.current.close()
-        wsRef.current = null
-      }
+      const ws = wsRef.current
+      wsRef.current = null
+      if (ws && ws.readyState < WebSocket.CLOSING) ws.close()
       lastConfigRef.current = null
       closeDecoder()
     }

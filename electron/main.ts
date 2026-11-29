@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
+import { pathToFileURL } from 'node:url'
 import { captureScreenshot, execAdb, installApk, pushToDownload } from './adb/executor'
 import { locateAdb } from './adb/locator'
 import { AdbDeviceTracker } from './adb/tracker'
@@ -33,6 +34,9 @@ const wirelessManager = new WirelessAdbManager()
 const emulatorManager = new EmulatorManager()
 const sessionManager = new SessionManager()
 const wsGateway = new MirrorWsGateway(sessionManager)
+const rendererFile = path.join(__dirname, '../renderer/index.html')
+const devRendererUrl = app.isPackaged ? undefined : process.env['ELECTRON_RENDERER_URL']
+const rendererUrl = devRendererUrl ? new URL(devRendererUrl) : pathToFileURL(rendererFile)
 
 let isQuitting = false
 let shutdownDone = false
@@ -43,10 +47,9 @@ async function performShutdownAndQuit(): Promise<void> {
     return
   }
   try {
-    await Promise.race([
-      shutdownServices(),
-      new Promise<void>((resolve) => setTimeout(resolve, 2500))
-    ])
+    await shutdownServices()
+  } catch (error) {
+    console.error('[DroidWall] Failed to shut down services:', error)
   } finally {
     shutdownDone = true
     app.quit()
@@ -119,13 +122,20 @@ function createMainWindow(): void {
     }
   })
 
-  if (process.env['ELECTRON_RENDERER_URL']) {
-    void win.loadURL(process.env['ELECTRON_RENDERER_URL'])
-  } else {
-    void win.loadFile(path.join(__dirname, '../renderer/index.html'))
-  }
+  win.webContents.on('will-navigate', (event) => {
+    if (event.url !== rendererUrl.href) event.preventDefault()
+  })
+  win.webContents.on('will-redirect', (event) => {
+    if (event.url !== rendererUrl.href) event.preventDefault()
+  })
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
   mainWindow = win
+  if (devRendererUrl) {
+    void win.loadURL(rendererUrl.href)
+  } else {
+    void win.loadFile(rendererFile)
+  }
 }
 
 function registerIpcHandlers(): void {
@@ -175,9 +185,23 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('devices:list', () => tracker.getDevices())
   ipcMain.handle('mirror:states', () => sessionManager.getAllStates())
-  ipcMain.handle('mirror:get-ws-url', (_e, serial: string) => wsGateway.getWsUrl(serial))
+  ipcMain.handle('mirror:get-ws-url', (event, serial: string) => {
+    const frame = event.senderFrame
+    if (
+      !frame ||
+      event.sender !== mainWindow?.webContents ||
+      frame !== event.sender.mainFrame ||
+      frame.url !== rendererUrl.href
+    ) {
+      throw new Error('只有主窗口可以请求投屏连接')
+    }
+    // Chromium sends file:// as the WebSocket Origin of a local renderer.
+    const origin = rendererUrl.protocol === 'file:' ? 'file://' : rendererUrl.origin
+    return wsGateway.getWsUrl(serial, origin)
+  })
 
   ipcMain.handle('mirror:start', async (_e, serial: string) => {
+    if (isQuitting) throw new Error('应用正在退出')
     return sessionManager.startMirror(serial)
   })
 
@@ -186,6 +210,7 @@ function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('mirror:start-all', async () => {
+    if (isQuitting) return
     const online = tracker.getDevices().filter((d) => d.state === 'device')
     await Promise.allSettled(online.map((d) => sessionManager.startMirror(d.serial)))
   })
@@ -195,6 +220,7 @@ function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('mirror:set-quality', async (_e, quality: QualityPreset) => {
+    if (isQuitting) return getConfig()
     const next = updateConfig({ quality })
     await sessionManager.setQuality(next.quality)
     return next
@@ -312,9 +338,12 @@ function registerIpcHandlers(): void {
 
 async function shutdownServices(): Promise<void> {
   wirelessManager.stop()
-  await sessionManager.stopAll()
   tracker.stop()
-  await wsGateway.stop()
+  try {
+    await sessionManager.stopAll()
+  } finally {
+    await wsGateway.stop()
+  }
 }
 
 app.whenReady().then(async () => {
@@ -322,7 +351,9 @@ app.whenReady().then(async () => {
   nativeTheme.themeSource = cfg.colorScheme
   sessionManager.setQuality(cfg.quality).catch(() => undefined)
 
-  wirelessManager.setConnectedSerialsProvider(() => new Set(tracker.getDevices().map((d) => d.serial)))
+  wirelessManager.setConnectedSerialsProvider(() => new Set(
+    tracker.getDevices().filter((device) => device.state === 'device').map((device) => device.serial)
+  ))
   wirelessManager.on('updated', (state: WirelessDiscoveryState) => {
     sendToRenderer('wireless:updated', state)
   })

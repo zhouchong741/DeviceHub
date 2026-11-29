@@ -139,15 +139,16 @@ export class AdbDeviceTracker extends EventEmitter {
   private handleSnapshot(payload: string): void {
     const nextDevices = parseTrackDevicesPayload(payload)
     const activeSerials = new Set(nextDevices.map((d) => d.serial))
+    const previousDevices = this.rawDevices
+    this.rawDevices = nextDevices
 
-    for (const cachedSerial of Array.from(this.propsCache.keys())) {
-      if (!activeSerials.has(cachedSerial)) {
-        this.propsCache.delete(cachedSerial)
-        this.emit('device-removed', cachedSerial)
+    for (const { serial } of previousDevices) {
+      if (!activeSerials.has(serial)) {
+        this.propsCache.delete(serial)
+        this.emit('device-removed', serial)
       }
     }
 
-    this.rawDevices = nextDevices
     this.emitUpdate()
 
     for (const dev of nextDevices) {

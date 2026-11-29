@@ -1,10 +1,7 @@
 import { RefreshCw, RotateCcw, Wifi, X } from 'lucide-react'
 import { useState } from 'react'
+import { isWirelessAdbSerial } from '../../shared/adb-wireless'
 import { useDeviceStore } from '../store/useDeviceStore'
-
-function isWirelessSerial(serial: string): boolean {
-  return /^\d+\.\d+\.\d+\.\d+:\d+$/.test(serial)
-}
 
 export function WirelessModal() {
   const activeModal = useDeviceStore((s) => s.activeModal)
@@ -25,9 +22,10 @@ export function WirelessModal() {
 
   if (activeModal !== 'wireless') return null
 
-  const connectedWifiDevices = devices.filter((d) => isWirelessSerial(d.serial))
-  const connectedWifiIps = new Set(connectedWifiDevices.map((d) => d.serial.split(':')[0]))
-  const usbDevices = devices.filter((d) => d.state === 'device' && !isWirelessSerial(d.serial) && !d.serial.startsWith('emulator-'))
+  const wirelessDevices = devices.filter((device) => isWirelessAdbSerial(device.serial))
+  const connectedCount = wirelessDevices.filter((device) => device.state === 'device').length
+  const discoveredServices = wirelessState.services.filter((service) => !service.alreadyConnected)
+  const usbDevices = devices.filter((d) => d.state === 'device' && !isWirelessAdbSerial(d.serial) && !d.serial.startsWith('emulator-'))
 
   const handleManualConnect = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
@@ -130,7 +128,7 @@ export function WirelessModal() {
                 {wirelessState.supported ? 'mDNS 自动发现运行中' : wirelessState.lastError || 'mDNS 不可用'}
               </span>
               <span className="px-2.5 py-1 rounded-full text-[11px] bg-[var(--tint-hover)] text-[var(--text-secondary)]">
-                发现 {wirelessState.services.length} 个广播 · 已连无线 {connectedWifiDevices.length} 台
+                发现 {wirelessState.services.length} 个广播 · 已连无线 {connectedCount} 台
               </span>
             </div>
 
@@ -165,7 +163,7 @@ export function WirelessModal() {
 
           {/* 列表 */}
           <div className="space-y-2.5">
-            {connectedWifiDevices.map((dev) => (
+            {wirelessDevices.map((dev) => (
               <div
                 key={dev.serial}
                 className="px-3.5 py-3 rounded-xl bg-[var(--action-pill-bg)] border border-[var(--shell-divider)] flex items-center justify-between gap-3"
@@ -175,8 +173,10 @@ export function WirelessModal() {
                     <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
                       {dev.marketName || dev.model || dev.serial}
                     </span>
-                    <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-md bg-[var(--accent-green)]/15 text-[var(--accent-green)]">
-                      已连接 · 可直接投屏
+                    <span className={`text-[10.5px] font-medium px-2 py-0.5 rounded-md ${dev.state === 'device'
+                      ? 'bg-[var(--accent-green)]/15 text-[var(--accent-green)]'
+                      : 'bg-[var(--tint-hover)] text-[var(--text-secondary)]'}`}>
+                      {dev.state === 'device' ? '已连接 · 可直接投屏' : '无线连接未就绪'}
                     </span>
                   </div>
                   <div className="mt-1 flex items-center gap-3 text-[11.5px] text-[var(--text-secondary)]">
@@ -194,11 +194,10 @@ export function WirelessModal() {
               </div>
             ))}
 
-            {wirelessState.services
-              .filter((s) => !s.alreadyConnected && !(s.serviceType === 'connect' && connectedWifiIps.has(s.ip)))
+            {discoveredServices
               .map((svc) => (
                 <div
-                  key={`${svc.serviceType}:${svc.address}`}
+                  key={`${svc.mdnsType}:${svc.address}`}
                   className="px-3.5 py-3 rounded-xl bg-[var(--action-pill-bg)] border border-[var(--shell-divider)] flex items-center justify-between gap-3"
                 >
                   <div className="min-w-0">
@@ -218,9 +217,7 @@ export function WirelessModal() {
                     </div>
                     <div className="mt-1 flex items-center gap-3 text-[11.5px] text-[var(--text-secondary)]">
                       <span className="mono-num">{svc.address}</span>
-                      <span>
-                        {svc.serviceType === 'pairing' ? '_adb-tls-pairing._tcp' : '_adb-tls-connect._tcp'}
-                      </span>
+                      <span>{svc.mdnsType}</span>
                     </div>
                   </div>
 
@@ -283,8 +280,8 @@ export function WirelessModal() {
               </div>
             ))}
 
-            {connectedWifiDevices.length === 0 &&
-              wirelessState.services.length === 0 &&
+            {wirelessDevices.length === 0 &&
+              discoveredServices.length === 0 &&
               usbDevices.length === 0 && (
                 <div className="py-10 text-center text-[12px] text-[var(--text-tertiary)] leading-relaxed">
                   暂未发现局域网无线调试设备

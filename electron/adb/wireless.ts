@@ -1,11 +1,26 @@
 import { EventEmitter } from 'events'
+import { getAdbNetworkHost, isWirelessAdbSerial, normalizeAdbMdnsName, type AdbMdnsType } from '../../shared/adb-wireless'
 import type { ActionResult, MdnsAdbService, WirelessDiscoveryState } from '../types'
 import { execAdb } from './executor'
 
 const POLL_INTERVAL_MS = 6000
 const AUTO_CONNECT_COOLDOWN_MS = 30000
 
-export function parseMdnsServicesOutput(output: string, connectedSerials: Set<string>): MdnsAdbService[] {
+function isMdnsServiceConnected(
+  { mdnsType, address, instanceName }: Pick<MdnsAdbService, 'mdnsType' | 'address' | 'instanceName'>,
+  connectedSerials: ReadonlySet<string>
+): boolean {
+  if (mdnsType === '_adb-tls-pairing._tcp') return false
+  const suffix = `.${mdnsType}`
+  const instance = normalizeAdbMdnsName(instanceName)
+  const name = instance.endsWith(suffix) ? instance : `${instance}${suffix}`
+  for (const serial of connectedSerials) {
+    if (serial.toLowerCase() === address.toLowerCase() || normalizeAdbMdnsName(serial) === name) return true
+  }
+  return false
+}
+
+export function parseMdnsServicesOutput(output: string, connectedSerials: ReadonlySet<string>): MdnsAdbService[] {
   const lines = output
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -17,29 +32,23 @@ export function parseMdnsServicesOutput(output: string, connectedSerials: Set<st
   for (const line of lines) {
     if (/^List of (?:discovered )?mdns services/i.test(line)) continue
     // adb mdns services 输出格式为 tab 分隔，且 instanceName 可能包含空格（如 "... (2)"）
-    const match = line.match(/^(.+?)\s+(_adb(?:-tls-(?:connect|pairing))?\._tcp\.?)\s+(\S+):(\d+)$/)
+    const match = line.match(/^(.+?)\s+(_adb(?:-tls-(?:connect|pairing))?\._tcp)\.?\s+(\S+):(\d+)$/i)
     if (!match) continue
 
     const instanceName = match[1].trim()
-    const rawType = match[2]
-    const ip = match[3]
+    const mdnsType = match[2].toLowerCase() as AdbMdnsType
+    const ip = match[3].replace(/^\[|\]$/g, '')
     const port = Number(match[4])
-    if (!ip || !Number.isFinite(port) || port <= 0) continue
+    if (!ip || port <= 0 || port > 65535) continue
 
-    const serviceType: 'connect' | 'pairing' = rawType.includes('pairing') ? 'pairing' : 'connect'
-    const address = `${ip}:${port}`
-    const dedupKey = `${serviceType}:${address}`
+    const serviceType = mdnsType === '_adb-tls-pairing._tcp' ? 'pairing' : 'connect'
+    const address = `${ip.includes(':') ? `[${ip}]` : ip}:${port}`
+    const dedupKey = `${mdnsType}:${address}`
     if (seen.has(dedupKey)) continue
     seen.add(dedupKey)
 
-    services.push({
-      instanceName,
-      serviceType,
-      ip,
-      port,
-      address,
-      alreadyConnected: connectedSerials.has(address)
-    })
+    const service = { instanceName, serviceType, mdnsType, ip, port, address } as const
+    services.push({ ...service, alreadyConnected: isMdnsServiceConnected(service, connectedSerials) })
   }
 
   return services
@@ -103,7 +112,7 @@ export class WirelessAdbManager extends EventEmitter {
       ...this.state,
       services: this.state.services.map((s) => ({
         ...s,
-        alreadyConnected: connected.has(s.address)
+        alreadyConnected: isMdnsServiceConnected(s, connected)
       }))
     }
   }
@@ -181,45 +190,25 @@ export class WirelessAdbManager extends EventEmitter {
     if (!this.adbPath) return
     const now = Date.now()
 
-    // 若同一无线 IP 同时存在多个已连端口（例如 :5555 与系统无线调试 TLS 端口），自动断开 :5555 去重
-    const portsByIp = new Map<string, string[]>()
-    for (const serial of this.getConnectedSerials()) {
-      const m = serial.match(/^(\d+\.\d+\.\d+\.\d+):(\d+)$/)
-      if (!m) continue
-      const list = portsByIp.get(m[1]) ?? []
-      list.push(serial)
-      portsByIp.set(m[1], list)
+    const connected = this.getConnectedSerials()
+    const connectedHosts = new Set(Array.from(connected, getAdbNetworkHost))
+    for (const service of services) {
+      if (isMdnsServiceConnected(service, connected)) connectedHosts.add(service.ip.toLowerCase())
     }
 
-    const connectedIps = new Set<string>(portsByIp.keys())
-    for (const [ip, serials] of portsByIp.entries()) {
-      if (serials.length > 1) {
-        const port5555 = `${ip}:5555`
-        if (serials.includes(port5555)) {
-          await this.disconnect(port5555)
-        }
-      }
-    }
-
-    // 优先连接非 5555 的系统原生无线调试 TLS 端口，再考虑 5555
-    const ordered = [...services].sort((a, b) => {
-      if (a.serviceType !== b.serviceType) {
-        return a.serviceType === 'connect' ? -1 : 1
-      }
-      if (a.port === 5555 && b.port !== 5555) return 1
-      if (a.port !== 5555 && b.port === 5555) return -1
-      return 0
-    })
+    const ordered = services.filter((service) => service.serviceType === 'connect').sort((a, b) =>
+      Number(b.mdnsType === '_adb-tls-connect._tcp') - Number(a.mdnsType === '_adb-tls-connect._tcp')
+    )
 
     for (const svc of ordered) {
-      if (svc.serviceType !== 'connect' || svc.alreadyConnected) continue
-      if (connectedIps.has(svc.ip)) continue
+      const host = svc.ip.toLowerCase()
+      if (connectedHosts.has(host) || isMdnsServiceConnected(svc, this.getConnectedSerials())) continue
       const lastAttempt = this.autoConnectCooldown.get(svc.address) ?? 0
       if (now - lastAttempt < AUTO_CONNECT_COOLDOWN_MS) continue
       this.autoConnectCooldown.set(svc.address, now)
       const res = await this.connect(svc.address)
       if (res.ok) {
-        connectedIps.add(svc.ip)
+        connectedHosts.add(host)
       }
     }
   }
@@ -285,6 +274,9 @@ export class WirelessAdbManager extends EventEmitter {
 
   async switchUsbToWireless(serial: string): Promise<ActionResult> {
     if (!this.adbPath) return { ok: false, error: '未检测到有效 adb' }
+    if (isWirelessAdbSerial(serial) || serial.startsWith('emulator-')) {
+      return { ok: false, error: '只有通过 USB 连接的真机可以切换为无线连接' }
+    }
     try {
       const { stdout: routeOut } = await execAdb(this.adbPath, ['-s', serial, 'shell', 'ip', 'route'], 5000)
       const ipMatch = routeOut.match(/\bsrc\s+(\d+\.\d+\.\d+\.\d+)\b/)

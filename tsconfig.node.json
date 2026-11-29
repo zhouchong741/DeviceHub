@@ -13,6 +13,7 @@
   },
   "include": [
     "electron.vite.config.ts",
-    "electron/**/*"
+    "electron/**/*",
+    "shared/**/*"
   ]
 }
